@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # 安装 VGN N75 灯效控制：udev 规则 + 图标 + 应用菜单/桌面入口
 # 用法: bash install.sh
 set -euo pipefail

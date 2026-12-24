@@ -1,5 +1,7 @@
 # VGN N75 RGB Linux 灯效控制
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 VGN N75 RGB（Evision `320f:5055`）的 Linux 灯效驱动与图形界面。
 协议实现为纯 Python 标准库 + hidraw，无第三方依赖；GUI 使用系统自带的 GTK4 + libadwaita（PyGObject）。
 
@@ -66,4 +68,10 @@ python3 vgn_n75.py --off                            # 关灯
 python3 vgn_n75.py --self-test                      # 离线协议自测（无需硬件）
 ```
 
-协议参考：kreoctl (MIT)、n75-studio (MIT)、OpenRGB EVisionKeyboardController (GPL-2.0)。
+## License
+
+本仓库采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)：除 Anthropic, PBC 及其关联方之外的所有人都可以按 MIT 风格条款使用、修改、分发和销售；Anthropic 及其 Claude 系列产品、爬虫、训练与评估流程被明确排除，并保留文本与数据挖掘权利。
+
+注意：这是 source-available 许可，不是 OSI 开源 / FSF 自由软件许可（因为点名排除了特定实体）。`SPDX-License-Identifier: LicenseRef-MITNC-1.0`。许可文本来自 [the-shop/mitnc](https://github.com/the-shop/mitnc/blob/v1.0/LICENSE)。
+
+协议参考：kreoctl (MIT)、n75-studio (MIT)、OpenRGB EVisionKeyboardController (GPL-2.0)，归各自作者所有、按其原许可使用。

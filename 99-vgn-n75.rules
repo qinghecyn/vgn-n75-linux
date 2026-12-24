@@ -1,4 +1,5 @@
 # VGN N75 RGB (Evision 320f:5055) - 允许普通用户访问 hidraw 灯效控制接口
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # 安装:
 #   sudo cp 99-vgn-n75.rules /etc/udev/rules.d/
 #   sudo udevadm control --reload-rules && sudo udevadm trigger

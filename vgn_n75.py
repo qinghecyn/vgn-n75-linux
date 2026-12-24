@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """
 VGN N75 RGB (Evision 320f:5055) Linux 灯效驱动 —— 纯标准库 / hidraw
 

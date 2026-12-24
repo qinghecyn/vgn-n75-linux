@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """VGN N75 RGB 键盘灯效 —— GTK4 / libadwaita 图形界面。
 
 设备读写与协议实现全部复用同目录的 vgn_n75.py，本文件只负责界面。
