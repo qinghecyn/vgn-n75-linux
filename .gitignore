@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+# 由 install.sh 按本机路径生成
+vgn-n75-gui.desktop
