@@ -140,8 +140,8 @@ def _probe_device(read: bool = True) -> dict:
     info["devices"] = devices
     if not devices:
         return info
-    candidates = [d for d in devices if d.get("is_vendor_iface")] or devices
-    info["path"] = candidates[0]["path"]
+    candidates = [d for d in devices if d.get("is_vendor_iface")]
+    info["path"] = candidates[0]["path"] if candidates else None
     if not read:
         return info
     try:
@@ -556,24 +556,26 @@ class N75Window(Adw.ApplicationWindow):
         def worker():
             result = None
             error = None
+            error_trace = None
             try:
                 result = fn()
             except Exception as exc:  # noqa: BLE001
                 error = exc
-            GLib.idle_add(self._finish_bg, label, on_ok, result, error)
+                error_trace = traceback.format_exc()
+            GLib.idle_add(self._finish_bg, label, on_ok, result, error, error_trace)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _finish_bg(self, label, on_ok, result, error):
+    def _finish_bg(self, label, on_ok, result, error, error_trace=None):
         self._busy = False
         self._set_controls_busy(False)
         if error is not None:
-            self._report_error(label, error)
+            self._report_error(label, error, error_trace)
         else:
             try:
                 on_ok(result)
             except Exception as exc:  # noqa: BLE001
-                self._report_error(label, exc)
+                self._report_error(label, exc, traceback.format_exc())
         return False
 
     def _set_controls_busy(self, busy: bool) -> None:
@@ -581,12 +583,13 @@ class N75Window(Adw.ApplicationWindow):
         self._off_btn.set_sensitive(not busy)
         self._refresh_btn.set_sensitive(not busy)
 
-    def _report_error(self, label: str, exc: BaseException) -> None:
+    def _report_error(self, label: str, exc: BaseException, error_trace: str | None = None) -> None:
         if isinstance(exc, (OSError, TimeoutError, ValueError)):
             message = str(exc)
         else:
             message = f"{type(exc).__name__}: {exc}"
-            self._log(traceback.format_exc().rstrip())
+            if error_trace:
+                self._log(error_trace.rstrip())
         self._log(f"{label}失败：{message}")
         self._toast(f"{label}失败")
         if _is_permission_error(exc):
@@ -650,6 +653,8 @@ class N75Window(Adw.ApplicationWindow):
                 self._set_banner("没有 hidraw 控制权限 —— 请重新插拔键盘，或安装 99-vgn-n75.rules")
             elif isinstance(error, TimeoutError) or "超时" in str(error):
                 self._set_banner("键盘没有应答 —— 请重新插拔键盘后再试")
+            elif "未找到" in str(error) or "未检测到" in str(error):
+                self._set_banner("未找到灯效控制接口（Usage Page 0xFF1C / Report ID 0x04）—— 请确认键盘以 USB 有线连接")
             else:
                 self._set_banner(f"读取失败：{first}")
             self._log(f"设备检测/读取失败：{error}")

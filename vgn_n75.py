@@ -171,6 +171,8 @@ def encode_mode_block(
 
 def decode_mode_block(block: bytes) -> dict:
     """把 18 字节参数块解码成可读状态"""
+    if len(block) < MODE_BLOCK_LEN:
+        raise ValueError(f"灯效参数块过短: {len(block)}/{MODE_BLOCK_LEN} 字节")
     mode_byte = block[0]
     brightness = min(4, block[1])
     speed = speed_from_hw(block[2])
@@ -268,7 +270,10 @@ class N75Keyboard:
 
     def _send(self, cmd: int, offset: int = 0, size: int = 0, data: bytes = b"") -> bytes:
         time.sleep(self.delay)
-        return self.tr.transact(build_report(cmd, offset, size, data))
+        reply = self.tr.transact(build_report(cmd, offset, size, data))
+        if len(reply) != REPORT_LEN:
+            raise OSError(f"短应答: {len(reply)}/{REPORT_LEN} 字节 (cmd=0x{cmd:02x})")
+        return reply
 
     def begin(self) -> None:
         self._send(CMD_BEGIN)
@@ -295,7 +300,10 @@ class N75Keyboard:
         self.begin()
         reply = self._send(CMD_READ_CONFIG, offset, MODE_BLOCK_LEN)
         self.end()
-        status = decode_mode_block(reply[8:8 + reply[4]])
+        payload = reply[8:8 + reply[4]]
+        if len(payload) < MODE_BLOCK_LEN:
+            raise OSError(f"短应答: 灯效参数块 {len(payload)}/{MODE_BLOCK_LEN} 字节")
+        status = decode_mode_block(payload)
         status["profile"] = profile
         return status
 
@@ -323,8 +331,70 @@ class N75Keyboard:
         return {"profile": target, "mode": mode, "block": block.hex(" ")}
 
 
+def _read_report_descriptor(name: str) -> Optional[bytes]:
+    """读取 /sys/class/hidraw/hidrawN 的 HID 报告描述符；读不到返回 None"""
+    path = f"/sys/class/hidraw/{name}/device/report_descriptor"
+    try:
+        with open(path, "rb") as fp:
+            return fp.read()
+    except OSError:
+        return None
+
+
+def _iter_hid_items(raw: bytes):
+    """遍历 HID 报告描述符的条目，产出 (type, tag, data)；type: 0=Main 1=Global 2=Local"""
+    i = 0
+    total = len(raw)
+    while i < total:
+        prefix = raw[i]
+        if prefix == 0xFE:  # long item: 0xFE size tag data...
+            if i + 3 > total:
+                return
+            i += 3 + raw[i + 1]
+            continue
+        size = prefix & 0x03
+        if size == 3:
+            size = 4
+        item_type = (prefix >> 2) & 0x03
+        tag = (prefix >> 4) & 0x0F
+        data = raw[i + 1:i + 1 + size]
+        if len(data) < size:
+            return
+        yield item_type, tag, data
+        i += 1 + size
+
+
+def descriptor_has_lighting_interface(raw: bytes) -> bool:
+    """HID 报告描述符里是否有 Usage Page 0xFF1C 的集合并带 Report ID 0x04"""
+    usage_page = 0
+    report_id = 0
+    globals_stack: list[tuple[int, int]] = []
+    collections: list[dict] = []
+    for item_type, tag, data in _iter_hid_items(raw):
+        value = int.from_bytes(data, "little") if data else 0
+        if item_type == 1:  # Global
+            if tag == 0x0:  # Usage Page
+                usage_page = value
+            elif tag == 0x8:  # Report ID
+                report_id = value
+                if collections:
+                    collections[-1]["report_ids"].add(value)
+            elif tag == 0xA:  # Push
+                globals_stack.append((usage_page, report_id))
+            elif tag == 0xB and globals_stack:  # Pop
+                usage_page, report_id = globals_stack.pop()
+        elif item_type == 0:  # Main
+            if tag == 0xA:  # Collection
+                collections.append({"vendor": usage_page == 0xFF1C, "report_ids": set()})
+            elif tag == 0xC and collections:  # End Collection
+                collection = collections.pop()
+                if collection["vendor"] and 0x04 in collection["report_ids"]:
+                    return True
+    return False
+
+
 def find_devices() -> list[dict]:
-    """扫描 /sys/class/hidraw，找出 VGN N75 RGB 的 vendor 控制接口"""
+    """扫描 /sys/class/hidraw，按 VID/PID 与 HID 报告描述符找出 VGN N75 RGB 的灯效控制接口"""
     results = []
     for sysfs in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
         uevent_path = os.path.join(sysfs, "device", "uevent")
@@ -349,13 +419,18 @@ def find_devices() -> list[dict]:
         name = os.path.basename(sysfs)
         dev_path = f"/dev/{name}"
         phys = uevent.get("HID_PHYS", "")
+        descriptor = _read_report_descriptor(name)
         results.append({
             "name": name,
             "path": dev_path,
             "phys": phys,
             "exists": os.path.exists(dev_path),
             "writable": os.access(dev_path, os.W_OK) if os.path.exists(dev_path) else False,
-            "is_vendor_iface": phys.endswith("input1"),
+            # 主判据：HID 报告描述符里出现 Usage Page 0xFF1C + Report ID 0x04
+            "is_vendor_iface": descriptor is not None and descriptor_has_lighting_interface(descriptor),
+            "descriptor_ok": descriptor is not None,
+            # 仅作辅助线索，不参与接口判定
+            "phys_hint": phys.endswith("input1"),
         })
     return results
 
@@ -365,11 +440,16 @@ def pick_vendor_device(devices: list[dict], explicit: Optional[str] = None) -> s
         if not os.path.exists(explicit):
             raise OSError(f"设备节点不存在: {explicit}")
         return explicit
-    candidates = [d for d in devices if d["is_vendor_iface"]] or devices
+    candidates = [d for d in devices if d["is_vendor_iface"]]
     if not candidates:
+        hint_paths = [d["path"] for d in devices if d.get("phys_hint")]
+        detail = ""
+        if hint_paths:
+            detail = "；phys 提示 " + ", ".join(hint_paths) + " 是 input1，但报告描述符不含灯效接口"
         raise OSError(
-            "未找到 VGN N75 RGB (320f:5055)。请确认键盘以 USB 有线模式连接，"
-            "并已加载 hid-generic 驱动。"
+            "未找到 VGN N75 RGB 灯效控制接口（Usage Page 0xFF1C / Report ID 0x04）"
+            + detail
+            + "。请确认键盘以 USB 有线模式连接，并已加载 hid-generic 驱动。"
         )
     for dev in candidates:
         if dev["writable"]:
@@ -389,7 +469,7 @@ def pick_vendor_device(devices: list[dict], explicit: Optional[str] = None) -> s
 
 
 def self_test() -> None:
-    """离线验证协议帧、校验和与灯效编解码，无需硬件"""
+    """离线验证协议帧、校验和、灯效编解码、BYTE_TO_MODE 与短应答边界，无需硬件"""
     mock = MockTransport()
     kb = N75Keyboard(mock, delay_ms=0)
 
@@ -399,16 +479,40 @@ def self_test() -> None:
     assert req[5:7] == b"\x41\x00" and req[8:11] == b"\x06\x04\x02"
     assert req[1] == (sum(req[3:]) & 0xFF) and req[2] == ((sum(req[3:]) >> 8) & 0xFF)
 
-    # 2) 参数编解码往返
-    block = encode_mode_block("breath", (255, 0, 128), 3, 2, "rtl", False)
-    assert len(block) == 18
-    assert block[0] == 0x05 and block[1] == 3 and block[2] == 3 and block[3] == 1
-    assert block[5:8] == bytes((255, 0, 128))
-    decoded = decode_mode_block(block)
-    assert decoded["mode"] == "breath" and decoded["speed"] == 2
-    assert decoded["direction"] == "rtl" and decoded["color"] == "#ff0080"
+    # 2) BYTE_TO_MODE 长度与一一对应
+    assert len(BYTE_TO_MODE) == len(MODES) - 1, (
+        f"BYTE_TO_MODE 应有 {len(MODES) - 1} 项，实际 {len(BYTE_TO_MODE)} 项"
+    )
+    seen_bytes: dict[int, str] = {}
+    for name, (byte, *_rest) in MODES.items():
+        if name == "off":
+            continue
+        assert byte not in seen_bytes, f"灯效字节 0x{byte:02X} 重复: {seen_bytes[byte]} / {name}"
+        seen_bytes[byte] = name
+        assert BYTE_TO_MODE.get(byte) == name, f"BYTE_TO_MODE[0x{byte:02X}] 应为 {name}"
 
-    # 3) 完整下发流程 + 状态回读
+    # 3) 所有灯效参数块往返
+    test_color = (255, 0, 128)
+    for name in MODES:
+        _, _, _, has_color, has_random = MODES[name]
+        block = encode_mode_block(name, test_color, 3, 2, "rtl", True)
+        assert len(block) == MODE_BLOCK_LEN, f"{name}: 参数块长度 {len(block)}"
+        decoded = decode_mode_block(block)
+        assert decoded["speed"] == 2 and decoded["direction"] == "rtl", name
+        if name == "off":
+            assert decoded["mode"] == "off" and decoded["brightness"] == 0, name
+            assert decoded["rainbow"] is False and decoded["color"] == "#000000", name
+        else:
+            assert decoded["mode"] == name, name
+            assert decoded["brightness"] == 3, name
+            assert decoded["rainbow"] is has_random, name
+            expect_color = "#ff0080" if (has_color or has_random) else "#000000"
+            assert decoded["color"] == expect_color, name
+        if name == "spectrum":
+            no_rainbow = decode_mode_block(encode_mode_block(name, test_color, 3, 2, "ltr", False))
+            assert no_rainbow["color"] == "#000000" and no_rainbow["rainbow"] is False
+
+    # 4) 完整下发流程 + 状态回读
     result = kb.apply_lighting("wave", (0, 200, 255), 4, 5, "ltr", True)
     assert result["profile"] == 0
     assert [r[3] for r in mock.written] == [CMD_BEGIN, CMD_READ_CONFIG, CMD_END,
@@ -419,11 +523,31 @@ def self_test() -> None:
     assert status["direction"] == "ltr" and status["color"] == "#00c8ff"
     assert status["rainbow"] is True
 
-    # 4) 关灯 = Static + brightness 0
+    # 5) 关灯 = Static + brightness 0
     kb.apply_lighting("off", (0, 0, 0), 0, 3, "ltr", False)
     assert kb.read_status()["mode"] == "off"
 
-    print("PASS: 帧结构 / 校验和 / 18 种灯效编码 / 事务序列 / 状态回读 全部通过")
+    # 6) 短应答 / 短参数块的边界检查
+    class ShortReplyTransport:
+        def transact(self, report: bytes, expect_ack: bool = True) -> bytes:
+            return report[:7]
+
+    try:
+        N75Keyboard(ShortReplyTransport(), delay_ms=0).get_active_profile()
+        raise AssertionError("短应答应当抛出 OSError")
+    except OSError as exc:
+        assert "短应答" in str(exc), str(exc)
+
+    try:
+        decode_mode_block(b"\x06\x04")
+        raise AssertionError("短参数块应当抛出 ValueError")
+    except ValueError as exc:
+        assert "过短" in str(exc), str(exc)
+
+    print(
+        f"PASS: 帧结构 / 校验和 / {len(MODES)} 种灯效往返 / BYTE_TO_MODE / "
+        "事务序列 / 状态回读 / 短应答边界 全部通过"
+    )
 
 
 def main() -> int:
@@ -470,7 +594,7 @@ def main() -> int:
             print("未检测到 VGN N75 RGB (320f:5055)")
             return 1
         for dev in devices:
-            role = "vendor 控制接口" if dev["is_vendor_iface"] else "键盘输入接口"
+            role = "灯效控制接口" if dev["is_vendor_iface"] else "输入接口"
             perm = "可读写" if dev["writable"] else ("需权限" if dev["exists"] else "节点不存在")
             print(f"{dev['path']:16} {role:14} {perm:8} {dev['phys']}")
         return 0
